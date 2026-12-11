@@ -1,18 +1,20 @@
 /**
  * The player's own music. A single engine for the whole page so songs keep
- * playing after the player window is closed and while walking around.
+ * playing after the player window is closed, while walking around, and while
+ * the tab is in the background or the phone is locked (like a music app).
  *
- * Uploaded songs play through Web Audio (so the visualiser can see them).
- * Linked songs play through a plain <audio> element: most hosts don't allow
- * cross-origin analysis, and routing them through Web Audio would mute them.
+ * Uploaded and linked songs play through one plain <audio> element, never
+ * through the world's Web Audio graph: phones keep a media element playing in
+ * the background (with lock-screen controls), but pause Web Audio. The
+ * visualiser listens in through captureStream() where the browser has it.
  * YouTube / YouTube Music songs play in YouTube's own embedded player (see
  * youtube.ts and YouTubeDock).
  */
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { db, onDbChange, type Track } from "./database";
-import { getAudioContext, getMusicDestination, duckBackgroundMusic, setAudioKeepAlive } from "./audio";
-import { loadYouTubeApi, youTubeErrorMessage, YT_STATE, type YTPlayer } from "./youtube";
+import { getAudioContext, duckBackgroundMusic } from "./audio";
+import { loadYouTubeApi, youTubeErrorMessage, YT_STATE, type YTPlayer, type YouTubeRef } from "./youtube";
 import { useSettings } from "@/store/settingsStore";
 
 export type RepeatMode = "all" | "one" | "off";
@@ -63,10 +65,8 @@ export const useMusic = create<MusicState>(() => ({
 }));
 
 // ------------------------------------------------------------------ engine
-let localEl: HTMLAudioElement | null = null;
-let remoteEl: HTMLAudioElement | null = null;
-let gain: GainNode | null = null;
-let analyser: AnalyserNode | null = null;
+/** The one <audio> element every song file and link plays through (one element, so moving on to the next song is allowed in the background). */
+let audioEl: HTMLAudioElement | null = null;
 let currentUrl: string | null = null;
 let artworkUrl: string | null = null;
 let active: HTMLAudioElement | null = null;
@@ -97,25 +97,44 @@ function makeEl() {
   return el;
 }
 
-function ensureLocalRouting() {
-  if (!localEl) localEl = makeEl();
+// The visualiser's ear: a copy of the element's sound (captureStream leaves the
+// element itself playing normally). Chrome, Edge and Android have it; elsewhere
+// the visualiser shows a gentle stand-in.
+let analyser: AnalyserNode | null = null;
+let captured: MediaStream | null = null;
+let tap: MediaStreamAudioSourceNode | null = null;
+let tapTrack: MediaStreamTrack | null = null;
+
+export function getAnalyser(): AnalyserNode | null {
+  // only uploaded songs: links are usually on other sites, which can't be listened in on
+  if (!active || !currentUrl) return null;
   const ctx = getAudioContext();
-  const dest = getMusicDestination();
-  if (ctx && dest && !gain) {
-    try {
-      const src = ctx.createMediaElementSource(localEl);
-      gain = ctx.createGain();
-      analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.82;
-      // the music bus is tuned for the soft background score; bring songs back up to full
-      src.connect(gain).connect(analyser).connect(dest);
-      gain.gain.value = 2 * useMusicPrefs.getState().volume;
-    } catch {
-      // already connected or unsupported: play un-routed
+  const el = active as HTMLAudioElement & { captureStream?: () => MediaStream };
+  if (!ctx || ctx.state !== "running" || typeof el.captureStream !== "function") return null;
+  try {
+    if (analyser && analyser.context !== ctx) analyser = tapTrack = null;
+    captured ??= el.captureStream();
+    // each new song gets a new track in the captured stream
+    const track = captured.getAudioTracks()[0];
+    if (!track) return null;
+    if (track !== tapTrack) {
+      if (!analyser) {
+        analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.82;
+        const silent = ctx.createGain();
+        silent.gain.value = 0;
+        analyser.connect(silent).connect(ctx.destination);
+      }
+      tap?.disconnect();
+      tap = ctx.createMediaStreamSource(new MediaStream([track]));
+      tap.connect(analyser);
+      tapTrack = track;
     }
+    return analyser;
+  } catch {
+    return null;
   }
-  return localEl;
 }
 
 // ------------------------------------------------------------------ YouTube
@@ -152,6 +171,9 @@ function ensureYouTube(): Promise<YTPlayer> {
             onStateChange: (e) => onYouTubeState(e.data),
             onError: (e) => {
               if (!ytActive) return;
+              // one blocked or deleted song in a playlist shouldn't end the playlist: skip it
+              const at = ytPlaylistAt();
+              if (at && at.index < at.count - 1) return p.nextVideo();
               useMusic.setState({ playing: false, loading: false, error: youTubeErrorMessage(e.data) });
             },
           },
@@ -177,7 +199,10 @@ function onYouTubeState(s: number) {
   } else if (s === YT_STATE.BUFFERING) {
     useMusic.setState({ loading: true });
   } else if (s === YT_STATE.ENDED) {
-    // a playlist moves on by itself; this is the end of the song, or of the whole playlist
+    // YouTube says "ended" after every song of a playlist, and moves on to the
+    // next one by itself: only the end of the last one moves the player along
+    const at = ytPlaylistAt();
+    if (at && at.index < at.count - 1 && useMusicPrefs.getState().repeat !== "one") return;
     useMusic.setState({ playing: false });
     onEnded();
   }
@@ -200,10 +225,41 @@ function noteYouTubeSong() {
   }
 }
 
+/**
+ * YouTube quietly ignores a playlist it won't open (private, Liked music, auto
+ * mixes): no error, and the last song just carries on. So after loading, check
+ * the player really switched, and say so if it didn't.
+ */
+let ytWatch = 0;
+function watchYouTubeLoad(trackId: string, ref: YouTubeRef, listBefore: string[] | null, samePlaylist: boolean) {
+  window.clearInterval(ytWatch);
+  const started = Date.now();
+  const before = JSON.stringify(listBefore);
+  ytWatch = window.setInterval(() => {
+    const s = useMusic.getState();
+    if (!ytActive || !yt || s.currentId !== trackId || s.error) return window.clearInterval(ytWatch);
+    const list = yt.getPlaylist();
+    const switched = ref.videoId ? yt.getVideoData()?.video_id === ref.videoId : !!list?.length && (samePlaylist || JSON.stringify(list) !== before);
+    if (switched) return window.clearInterval(ytWatch);
+    if (Date.now() - started < 10000) return;
+    // let go of the player completely, so pressing play again tries this song afresh
+    // (rather than resuming whatever YouTube still has loaded)
+    stopYouTube();
+    useMusic.setState({
+      playing: false,
+      loading: false,
+      error: ref.playlistId
+        ? "YouTube wouldn't open this playlist. Only public or unlisted playlists can play here: private playlists, Liked music and the automatic “Mix” playlists can't. In YouTube Music you can set a playlist to Public or Unlisted, or add its songs one by one."
+        : "YouTube couldn't open this song right now. Check the link, or try another version of the song.",
+    });
+  }, 500);
+}
+
 function stopYouTube() {
   if (!ytActive) return;
   ytActive = false;
   window.clearInterval(ytPoll);
+  window.clearInterval(ytWatch);
   yt?.stopVideo();
   useMusic.setState({ nowPlaying: null });
 }
@@ -216,11 +272,9 @@ function ytPlaylistAt() {
 
 function applyVolume() {
   const v = useMusicPrefs.getState().volume;
-  if (gain) gain.gain.value = 2 * v;
-  else if (localEl) localEl.volume = v;
   const s = useSettings.getState();
   const outside = s.muted ? 0 : Math.min(1, v * s.musicVolume * s.masterVolume);
-  if (remoteEl) remoteEl.volume = outside;
+  if (audioEl) audioEl.volume = outside;
   if (yt) {
     if (outside === 0) yt.mute();
     else {
@@ -228,10 +282,6 @@ function applyVolume() {
       yt.setVolume(Math.round(outside * 100));
     }
   }
-}
-
-export function getAnalyser(): AnalyserNode | null {
-  return active === localEl ? analyser : null;
 }
 
 function currentTrack() {
@@ -269,16 +319,39 @@ function init() {
   onDbChange("tracks", load);
   useMusicPrefs.subscribe(applyVolume);
   useSettings.subscribe(applyVolume);
-  setAudioKeepAlive(() => useMusic.getState().playing);
   useMusic.subscribe((s, prev) => {
     if (s.playing !== prev.playing) duckBackgroundMusic(s.playing);
+    if (s.playing !== prev.playing || s.duration !== prev.duration || s.currentId !== prev.currentId) updateLockScreen();
   });
+  // the lock screen / notification / media keys drive the player like a music app
   if ("mediaSession" in navigator) {
-    navigator.mediaSession.setActionHandler("play", () => toggle(true));
-    navigator.mediaSession.setActionHandler("pause", () => toggle(false));
-    navigator.mediaSession.setActionHandler("nexttrack", () => next());
-    navigator.mediaSession.setActionHandler("previoustrack", () => prev());
+    const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
+      ["play", () => toggle(true)],
+      ["pause", () => toggle(false)],
+      ["stop", () => stop()],
+      ["nexttrack", () => next()],
+      ["previoustrack", () => prev()],
+      ["seekto", (d) => d.seekTime != null && seek(d.seekTime)],
+    ];
+    for (const [action, fn] of handlers) {
+      try {
+        navigator.mediaSession.setActionHandler(action, fn);
+      } catch {
+        // this browser doesn't offer that button
+      }
+    }
   }
+}
+
+/** Keep the lock screen's play state and progress bar in step. */
+function updateLockScreen() {
+  if (!("mediaSession" in navigator)) return;
+  const { playing, currentId, position, duration } = useMusic.getState();
+  navigator.mediaSession.playbackState = currentId ? (playing ? "playing" : "paused") : "none";
+  try {
+    if (currentId && duration > 0) navigator.mediaSession.setPositionState({ duration, position: Math.min(position, duration), playbackRate: 1 });
+    else navigator.mediaSession.setPositionState();
+  } catch {}
 }
 
 /** Load the playlist (call when the player UI mounts). */
@@ -295,6 +368,7 @@ export async function play(id?: string) {
 
   if (t.youtube) {
     const fresh = t.id !== state.currentId || !ytActive;
+    const prevPlaylist = ytActive ? currentTrack()?.youtube?.playlistId : undefined;
     if (fresh) {
       active?.pause();
       active = null;
@@ -309,8 +383,14 @@ export async function play(id?: string) {
       if (useMusic.getState().currentId !== t.id || !ytActive) return;
       applyVolume();
       if (!fresh) p.playVideo();
-      else if (t.youtube.videoId) p.loadVideoById(t.youtube.videoId);
-      else if (t.youtube.playlistId) p.loadPlaylist({ list: t.youtube.playlistId, listType: "playlist", index: 0 });
+      else {
+        const listBefore = p.getPlaylist();
+        // stop the last song first, so it can never carry on under the new one's name
+        p.stopVideo();
+        if (t.youtube.videoId) p.loadVideoById(t.youtube.videoId);
+        else if (t.youtube.playlistId) p.loadPlaylist({ list: t.youtube.playlistId, listType: "playlist", index: 0 });
+        watchYouTubeLoad(t.id, t.youtube, listBefore, !!prevPlaylist && prevPlaylist === t.youtube.playlistId);
+      }
     } catch (e) {
       useMusic.setState({ playing: false, loading: false, error: (e as Error).message });
     }
@@ -324,16 +404,11 @@ export async function play(id?: string) {
       URL.revokeObjectURL(currentUrl);
       currentUrl = null;
     }
-    let el: HTMLAudioElement;
+    const el = (audioEl ??= makeEl());
     if (t.blob) {
-      el = ensureLocalRouting();
       currentUrl = URL.createObjectURL(t.blob);
       el.src = currentUrl;
-    } else {
-      if (!remoteEl) remoteEl = makeEl();
-      el = remoteEl;
-      el.src = t.url ?? "";
-    }
+    } else el.src = t.url ?? "";
     active = el;
     applyVolume();
     useMusic.setState({ currentId: t.id, position: 0, duration: 0, loading: true, error: null });
@@ -361,7 +436,7 @@ export function stop() {
   active?.pause();
   if (active) active.removeAttribute("src");
   active = null;
-  useMusic.setState({ currentId: null, playing: false, position: 0, duration: 0, loading: false });
+  useMusic.setState({ currentId: null, playing: false, position: 0, duration: 0, loading: false, error: null });
 }
 
 function step(dir: 1 | -1, fromEnded = false) {
@@ -431,6 +506,8 @@ export function seek(seconds: number) {
   if (!Number.isFinite(seconds)) return;
   if (ytActive) yt?.seekTo(Math.max(0, seconds), true);
   else if (active) active.currentTime = Math.max(0, seconds);
+  useMusic.setState({ position: Math.max(0, seconds) });
+  updateLockScreen();
 }
 
 export function clearMusicError() {

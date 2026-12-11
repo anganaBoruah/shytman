@@ -174,16 +174,11 @@ export function startAudio() {
   unsubscribe = useSettings.subscribe(applyVolumes);
   document.addEventListener("visibilitychange", () => {
     if (!engine) return;
-    // keep playing in the background only while the player's own songs are on
-    if (document.hidden && !keepAlive()) void engine.ctx.suspend();
+    // the world goes quiet in the background; the player's own songs don't run
+    // through here (see musicPlayer.ts), so they carry on like a music app
+    if (document.hidden) void engine.ctx.suspend();
     else void engine.ctx.resume();
   });
-}
-
-let keepAlive: () => boolean = () => false;
-/** Let the music player keep audio running while the page is in the background. */
-export function setAudioKeepAlive(fn: () => boolean) {
-  keepAlive = fn;
 }
 
 export function isAudioStarted() {
@@ -568,11 +563,6 @@ export function pluckString(hz: number, opts: { volume?: number; brightness?: nu
 
 export function getAudioContext(): AudioContext | null {
   return engine?.ctx ?? null;
-}
-
-/** Destination for the music player (respects music volume + mute). */
-export function getMusicDestination(): AudioNode | null {
-  return engine?.music ?? null;
 }
 
 export function stopAudio() {

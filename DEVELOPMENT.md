@@ -161,7 +161,17 @@ like you. The birthday message is the one from the brief, addressed to Titman.
       (`data-yt-anchor`) while the Music app is open, otherwise as a small
       corner card with play/pause and stop. Titles fill in from YouTube on
       first play.
-    - Shuffle and repeat, volume, seek, visualiser, lock-screen controls.
+    - Shuffle and repeat, volume, seek, visualiser, lock-screen controls
+      (play/pause, next/previous, stop, seek, progress).
+    - Keeps playing until the tab or browser is closed, including in a
+      background tab or with the phone locked. Song files and links play
+      through one plain `<audio>` element, never the world's Web Audio graph,
+      because phones pause Web Audio in the background. The visualiser listens
+      in via `captureStream()` where available. The world's own sounds pause
+      while the tab is hidden.
+    - YouTube songs that won't load (private playlists, Liked music, automatic
+      Mix playlists) are detected: YouTube silently ignores them, so the player
+      checks it really switched within 10 s and otherwise stops and explains.
     - Preferences persisted; background music ducks while your songs play.
   - Instrument: guitar and ukulele with strum-by-drag, chords and keys.
   - Settings: volumes and mute, time of day, weather, graphics, camera, storage
@@ -215,8 +225,14 @@ Everything is currently made in code, so nothing is missing for it to work.
   played (API and terms restrictions). Some YouTube music videos are blocked
   from embedding by their owners; the player says so. Linked and YouTube songs
   can't feed the visualiser because of cross-origin rules, so it shows a gentle
-  stand-in animation for them. There is no YouTube account sign-in: songs are
-  added by pasting share links.
+  stand-in animation for them. Safari and Firefox lack `captureStream()`, so
+  uploaded songs get the stand-in there too. There is no YouTube account
+  sign-in: songs are added by pasting share links.
+- **YouTube in the background on phones:** YouTube's player usually pauses
+  when the phone locks or you switch apps (background play is a YouTube Premium
+  feature), and a website can't override that. Uploaded songs and audio links
+  keep playing. In a desktop background tab, YouTube generally keeps playing
+  (not yet verified here).
 - **Storage can be cleared by the browser.** iOS Safari in particular may evict
   site data under storage pressure or after long inactivity. The Settings
   screen offers "keep my things" (persistent storage) and backups. Backups

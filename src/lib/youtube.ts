@@ -34,6 +34,9 @@ export function parseYouTubeLink(raw: string): YouTubeRef | { error: string } | 
     // a song shared from inside a playlist is still just that song
     return { videoId: v };
   }
+  if (list === "LM" || list === "LL") {
+    return { error: "Liked music is private to your account, so it can't play here. Make a playlist of those songs, set it to Public or Unlisted, and share that link instead." };
+  }
   if (list && /^[\w-]{10,}$/.test(list)) return { playlistId: list };
   if (host === "music.youtube.com" && u.pathname.startsWith("/browse")) {
     return { error: "Album and artist pages can't be played directly. Open the album, tap ⋮ → Share → Copy link, and paste that instead." };

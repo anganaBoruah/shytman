@@ -90,7 +90,7 @@ function Visualiser({ playing }: { playing: boolean }) {
           const bin = Math.floor(Math.pow(i / bars, 1.4) * 90) + 1;
           target = data[bin] / 255;
         } else if (playingRef.current) {
-          // linked songs can't be analysed: a gentle stand-in that still breathes with the music
+          // nothing to listen in on (links, YouTube, or no captureStream): a gentle stand-in that still breathes with the music
           target = 0.25 + 0.2 * Math.sin(t * 0.004 + i * 0.5) * Math.sin(t * 0.0013 + i * 0.21) + 0.1 * Math.sin(t * 0.009 + i);
         } else target = 0.04;
         levels[i] += (target - levels[i]) * 0.25;
